@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# codex-insights - Analyze Codex CLI session history and open HTML report
+# https://github.com/atani/codex-insights
+set -euo pipefail
+
+# Resolve symlinks to find real script location
+SOURCE="$0"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
+ANALYZE_SH="${SCRIPT_DIR}/analyze.sh"
+
+CODEX_DIR="${HOME}/.codex"
+HISTORY="${CODEX_DIR}/history.jsonl"
+SESSIONS_DIR="${CODEX_DIR}/sessions"
+OUTPUT_DIR="${CODEX_DIR}/usage-data"
+INSIGHTS_JSON="${OUTPUT_DIR}/insights.json"
+mkdir -p "$OUTPUT_DIR"
+
+# ── Dependency check ──
+for cmd in jq codex; do
+  if ! command -v "$cmd" &>/dev/null; then
+    echo "Error: $cmd is required." >&2
+    [[ "$cmd" == "codex" ]] && echo "  Install Codex CLI: https://github.com/openai/codex" >&2
+    [[ "$cmd" == "jq" ]] && echo "  brew install jq" >&2
+    exit 1
+  fi
+done
+
+if [[ ! -f "$HISTORY" ]]; then
+  echo "Error: ${HISTORY} not found. Run Codex CLI first." >&2
+  exit 1
+fi
+
+# ── Flags ──
+FORCE=false
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=true ;;
+  esac
+done
+
+# ── AI Analysis: generate insights.json via codex exec ──
+generate_insights() {
+  echo "Generating AI analysis..."
+
+  # Collect context
+  local total_messages unique_sessions
+  total_messages=$(wc -l < "$HISTORY" | tr -d ' ')
+  unique_sessions=$(jq -r '.session_id' "$HISTORY" | sort -u | wc -l | tr -d ' ')
+
+  local sample_msgs
+  sample_msgs=$(jq -r '[.session_id[:8], .text] | join(": ")' "$HISTORY" | tail -80)
+
+  local projects
+  projects=$(find "$SESSIONS_DIR" -name '*.jsonl' -print0 2>/dev/null \
+    | xargs -0 jq -r 'select(.type == "session_meta") | .payload.cwd // empty' 2>/dev/null \
+    | sort | uniq -c | sort -rn | head -10)
+
+  local tools
+  tools=$(find "$SESSIONS_DIR" -name '*.jsonl' -print0 2>/dev/null \
+    | xargs -0 jq -r 'select(.type == "response_item") | .payload | select(.type == "function_call") | .name // empty' 2>/dev/null \
+    | sort | uniq -c | sort -rn | head -10)
+
+  local session_snippets=""
+  local count=0
+  while IFS= read -r sf; do
+    [[ -z "$sf" ]] && continue
+    session_snippets+="--- session $((count+1)) ---"$'\n'
+    session_snippets+=$(jq -c 'select(.type == "session_meta" or .type == "event_msg" or (.type == "response_item" and .payload.type == "function_call"))' "$sf" 2>/dev/null | head -15)
+    session_snippets+=$'\n'
+    count=$((count + 1))
+  done < <(find "$SESSIONS_DIR" -name '*.jsonl' 2>/dev/null | sort -r | head -5)
+
+  local tmpout
+  tmpout=$(mktemp)
+  trap 'rm -f "$tmpout"' RETURN
+
+  # Run codex exec with prompt via stdin, output to temp file
+  cat <<PROMPT | codex exec --skip-git-repo-check -o "$tmpout" - 2>/dev/null || true
+Analyze this Codex CLI usage data and output ONLY valid JSON (no markdown, no code fences, no explanation).
+
+## Stats
+- Total messages: ${total_messages}
+- Sessions: ${unique_sessions}
+
+## Projects (count name):
+${projects}
+
+## Tools (count name):
+${tools}
+
+## Recent user messages (session: text):
+${sample_msgs}
+
+## Session snippets:
+${session_snippets}
+
+Output this exact JSON structure:
+{
+  "at_a_glance": {
+    "working": "what's working well (1-2 sentences, Simplified Chinese)",
+    "hindering": "what's causing friction (1-2 sentences, Simplified Chinese)",
+    "quick_wins": "easy improvements (1-2 sentences, Simplified Chinese)"
+  },
+  "wins": [{"title": "short title (Simplified Chinese)", "desc": "description (Simplified Chinese)"}],
+  "friction": [{"title": "short title", "desc": "description", "example": "concrete example from the data"}],
+  "instructions_additions": [{"text": "rule to add to instructions.md (Simplified Chinese)", "why": "reason (Simplified Chinese)"}],
+  "suggestions": [{"title": "numbered title", "desc": "description", "prompt": "ready-to-paste Codex prompt (Simplified Chinese)"}],
+  "comparison": {
+    "codex": ["bullet point about Codex usage"],
+    "claude": ["bullet point about Claude Code usage (if data available, otherwise skip)"]
+  }
+}
+
+Rules:
+- All user-facing analysis text must be in natural Simplified Chinese
+- 3 wins, 3-4 friction points, 2-3 instructions additions, 3-5 suggestions
+- Suggestions must have actionable prompts that can be pasted directly into Codex
+- Base everything on the ACTUAL data above, do not fabricate
+- Output ONLY the JSON object, nothing else
+PROMPT
+
+  # Read response and strip markdown fences
+  local response
+  response=$(sed '/^```/d' "$tmpout" 2>/dev/null) || true
+
+  if [[ -n "$response" ]] && echo "$response" | jq . >/dev/null 2>&1; then
+    echo "$response" | jq . > "$INSIGHTS_JSON"
+    echo "  Done."
+  else
+    echo "  AI analysis failed. Generating stats-only report." >&2
+    return 1
+  fi
+}
+
+# Run AI analysis (use cache if fresh < 1 hour)
+stale=true
+if [[ -f "$INSIGHTS_JSON" ]] && [[ "$FORCE" != true ]]; then
+  age=$(( $(date +%s) - $(stat -f %m "$INSIGHTS_JSON" 2>/dev/null || stat -c %Y "$INSIGHTS_JSON" 2>/dev/null || echo 0) ))
+  if [[ $age -lt 3600 ]]; then
+    stale=false
+    echo "Using cached analysis ($(( age / 60 ))min old). Use --force to refresh."
+  fi
+fi
+if [[ "$stale" == true ]]; then
+  generate_insights || true
+fi
+
+# ── Generate HTML report ──
+echo "Generating report..."
+output=$(bash "$ANALYZE_SH")
+echo "Report: ${output}"
+
+# Open in browser
+if command -v open &>/dev/null; then
+  open "$output"
+elif command -v xdg-open &>/dev/null; then
+  xdg-open "$output"
+else
+  echo "Open in browser: ${output}"
+fi
